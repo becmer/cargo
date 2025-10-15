@@ -244,7 +244,15 @@ fn build_resolve_graph_r(
         for (dep_id, deps) in iter {
             let mut dep_kinds = Vec::new();
 
-            let targets = package_map[&dep_id].targets();
+            let Some(pkg) = package_map.get(&dep_id) else {
+                target_data.gctx.shell().warn(&format!(
+                    "{} ignoring invalid dependency `{}` which is missing a lib target",
+                    pkg_id,
+                    dep_id.name(),
+                ))?;
+                continue;
+            };
+            let targets = pkg.targets();
 
             // Try to get the extern name for lib, or crate name for bins.
             let extern_name = |target| {

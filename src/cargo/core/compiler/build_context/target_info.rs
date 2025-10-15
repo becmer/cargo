@@ -1001,23 +1001,10 @@ impl<'gctx> RustcTargetData<'gctx> {
         // correctly represents all the kinds that can happen. When we have
         // other ways for targets to appear at places that are not the root units,
         // we may have to revisit this.
-        fn artifact_targets(package: &Package) -> impl Iterator<Item = CompileKind> + '_ {
-            package
-                .manifest()
-                .dependencies()
-                .iter()
-                .filter_map(|d| d.artifact()?.target()?.to_compile_kind())
-        }
         let all_kinds = requested_kinds
             .iter()
             .copied()
-            .chain(ws.members().flat_map(|p| {
-                p.manifest()
-                    .default_kind()
-                    .into_iter()
-                    .chain(p.manifest().forced_kind())
-                    .chain(artifact_targets(p))
-            }));
+            .chain(ws.members().flat_map(Package::compile_kinds));
         for kind in all_kinds {
             res.merge_compile_kind(kind)?;
         }

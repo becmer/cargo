@@ -251,6 +251,22 @@ impl Package {
             hints: self.hints().cloned(),
         }
     }
+
+    pub fn compile_kinds(&self) -> impl Iterator<Item = CompileKind> + '_ {
+        self.manifest()
+            .default_kind()
+            .into_iter()
+            .chain(self.manifest().forced_kind())
+            .chain(self.artifact_targets())
+    }
+
+    fn artifact_targets(&self) -> impl Iterator<Item = CompileKind> + '_ {
+        self
+            .manifest()
+            .dependencies()
+            .iter()
+            .filter_map(|d| d.artifact()?.target()?.to_compile_kind())
+    }
 }
 
 impl fmt::Display for Package {
@@ -487,88 +503,16 @@ impl<'gctx> PackageSet<'gctx> {
     #[tracing::instrument(skip_all)]
     pub fn download_accessible(
         &self,
-        resolve: &Resolve,
+        resolve: &FilteredResolve<'_>,
         root_ids: &[PackageId],
-        has_dev_units: HasDevUnits,
         requested_kinds: &[CompileKind],
-        target_data: &RustcTargetData<'gctx>,
-        force_all_targets: ForceAllTargets,
+        target_data: &mut RustcTargetData<'_>,
     ) -> CargoResult<()> {
-        fn collect_used_deps(
-            used: &mut BTreeSet<(PackageId, CompileKind)>,
-            resolve: &Resolve,
-            pkg_id: PackageId,
-            has_dev_units: HasDevUnits,
-            requested_kind: CompileKind,
-            target_data: &RustcTargetData<'_>,
-            force_all_targets: ForceAllTargets,
-        ) -> CargoResult<()> {
-            if !used.insert((pkg_id, requested_kind)) {
-                return Ok(());
-            }
-            let requested_kinds = &[requested_kind];
-            let filtered_deps = PackageSet::filter_deps(
-                pkg_id,
-                resolve,
-                has_dev_units,
-                requested_kinds,
-                target_data,
-                force_all_targets,
-            );
-            for (pkg_id, deps) in filtered_deps {
-                collect_used_deps(
-                    used,
-                    resolve,
-                    pkg_id,
-                    has_dev_units,
-                    requested_kind,
-                    target_data,
-                    force_all_targets,
-                )?;
-                let artifact_kinds = deps.iter().filter_map(|dep| {
-                    Some(
-                        dep.artifact()?
-                            .target()?
-                            .to_resolved_compile_kind(*requested_kinds.iter().next().unwrap()),
-                    )
-                });
-                for artifact_kind in artifact_kinds {
-                    collect_used_deps(
-                        used,
-                        resolve,
-                        pkg_id,
-                        has_dev_units,
-                        artifact_kind,
-                        target_data,
-                        force_all_targets,
-                    )?;
-                }
-            }
-            Ok(())
-        }
-
         // This is sorted by PackageId to get consistent behavior and error
         // messages for Cargo's testsuite. Perhaps there is a better ordering
         // that optimizes download time?
-        let mut to_download = BTreeSet::new();
-
-        for id in root_ids {
-            for requested_kind in requested_kinds {
-                collect_used_deps(
-                    &mut to_download,
-                    resolve,
-                    *id,
-                    has_dev_units,
-                    *requested_kind,
-                    target_data,
-                    force_all_targets,
-                )?;
-            }
-        }
-        let to_download = to_download
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect::<BTreeSet<_>>();
+        let mut to_download = DepVisitor::new(resolve, requested_kinds, target_data);
+        to_download.visit(root_ids.iter().copied())?;
         self.get_many(to_download.into_iter())?;
         Ok(())
     }
@@ -578,25 +522,17 @@ impl<'gctx> PackageSet<'gctx> {
     pub(crate) fn warn_no_lib_packages_and_artifact_libs_overlapping_deps(
         &self,
         ws: &Workspace<'gctx>,
-        resolve: &Resolve,
+        resolve: &FilteredResolve<'_>,
         root_ids: &[PackageId],
-        has_dev_units: HasDevUnits,
         requested_kinds: &[CompileKind],
         target_data: &RustcTargetData<'_>,
-        force_all_targets: ForceAllTargets,
     ) -> CargoResult<()> {
         let no_lib_pkgs: BTreeMap<PackageId, Vec<(&Package, &HashSet<Dependency>)>> = root_ids
             .iter()
             .map(|&root_id| {
-                let dep_pkgs_to_deps: Vec<_> = PackageSet::filter_deps(
-                    root_id,
-                    resolve,
-                    has_dev_units,
-                    requested_kinds,
-                    target_data,
-                    force_all_targets,
-                )
-                .collect();
+                let dep_pkgs_to_deps = resolve.deps(root_id, requested_kinds, |dep, kind| {
+                    Ok(target_data.dep_platform_activated(dep, kind))
+                })?;
 
                 let dep_pkgs_and_deps = dep_pkgs_to_deps
                     .into_iter()
@@ -607,9 +543,9 @@ impl<'gctx> PackageSet<'gctx> {
                         })
                     })
                     .collect();
-                (root_id, dep_pkgs_and_deps)
+                Ok::<_, anyhow::Error>((root_id, dep_pkgs_and_deps))
             })
-            .collect();
+            .try_collect()?;
 
         for (pkg_id, dep_pkgs) in no_lib_pkgs {
             for (_dep_pkg_without_lib_target, deps) in dep_pkgs {
@@ -627,36 +563,6 @@ impl<'gctx> PackageSet<'gctx> {
             }
         }
         Ok(())
-    }
-
-    fn filter_deps<'a>(
-        pkg_id: PackageId,
-        resolve: &'a Resolve,
-        has_dev_units: HasDevUnits,
-        requested_kinds: &'a [CompileKind],
-        target_data: &'a RustcTargetData<'_>,
-        force_all_targets: ForceAllTargets,
-    ) -> impl Iterator<Item = (PackageId, &'a HashSet<Dependency>)> + 'a {
-        resolve
-            .deps(pkg_id)
-            .filter(move |&(_id, deps)| {
-                deps.iter().any(|dep| {
-                    if dep.kind() == DepKind::Development && has_dev_units == HasDevUnits::No {
-                        return false;
-                    }
-                    if force_all_targets == ForceAllTargets::No {
-                        let activated = requested_kinds
-                            .iter()
-                            .chain(Some(&CompileKind::Host))
-                            .any(|kind| target_data.dep_platform_activated(dep, *kind));
-                        if !activated {
-                            return false;
-                        }
-                    }
-                    true
-                })
-            })
-            .into_iter()
     }
 
     pub fn sources(&self) -> Ref<'_, SourceMap<'gctx>> {
@@ -677,6 +583,123 @@ impl<'gctx> PackageSet<'gctx> {
         let mut sources = self.sources.borrow_mut();
         let other_sources = set.sources.into_inner();
         sources.add_source_map(other_sources);
+    }
+}
+
+struct DepVisitor<'a, 'gctx> {
+    resolve: &'a FilteredResolve<'a>,
+    requested_kinds: &'a [CompileKind],
+    target_data: &'a mut RustcTargetData<'gctx>,
+    visited: BTreeSet<(PackageId, CompileKind)>,
+}
+
+impl<'a, 'gctx> DepVisitor<'a, 'gctx> {
+    fn new(
+        resolve: &'a FilteredResolve<'a>,
+        requested_kinds: &'a [CompileKind],
+        target_data: &'a mut RustcTargetData<'gctx>,
+    ) -> Self {
+        Self {
+            resolve,
+            requested_kinds,
+            target_data,
+            visited: BTreeSet::new(),
+        }
+    }
+
+    fn visit_one(&mut self, pkg: PackageId, requested_kind: CompileKind) -> CargoResult<()>
+    {
+        if !self.visited.insert((pkg, requested_kind)) {
+            return Ok(());
+        }
+
+        // drop_println!(self.target_data.gctx, "[{}] {pkg}", self.target_data.short_name(&requested_kind));
+
+        let primary_kind = *self.requested_kinds.iter().next().unwrap();
+        let requested_kinds = &[requested_kind];
+
+        for (pkg, deps) in self.resolve.deps(pkg, requested_kinds, |dep, kind| {
+            self.target_data.merge_compile_kind(kind)?;
+            Ok(self.target_data.dep_platform_activated(dep, kind))
+        })? {
+            self.visit_one(pkg, requested_kind)?;
+            let artifact_kinds = deps.into_iter().filter_map(|dep| {
+                Some(dep.artifact()?.target()?.to_resolved_compile_kind(primary_kind))
+            }).collect::<Vec<_>>();
+            for artifact_kind in artifact_kinds {
+                self.visit_one(pkg, artifact_kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit<I>(&mut self, pkgs: I) -> CargoResult<()>
+    where
+        I: IntoIterator<Item = PackageId>,
+    {
+        for pkg in pkgs {
+            for requested_kind in self.requested_kinds.iter().copied() {
+                self.visit_one(pkg, requested_kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = PackageId> {
+        let collected = self.visited.into_iter().map(|(p, _)| p).collect::<BTreeSet<_>>();
+        collected.into_iter()
+    }
+}
+
+pub struct FilteredResolve<'a> {
+    resolve: &'a Resolve,
+    has_dev_units: HasDevUnits,
+    force_all_targets: ForceAllTargets,
+}
+
+impl Resolve {
+    pub fn filter(
+        &self,
+        has_dev_units: HasDevUnits,
+        force_all_targets: ForceAllTargets,
+    ) -> FilteredResolve<'_> {
+        FilteredResolve {
+            resolve: self,
+            has_dev_units,
+            force_all_targets,
+        }
+    }
+}
+
+impl<'a> FilteredResolve<'a> {
+    fn deps<'b, F>(&'b self, pkg: PackageId, kinds: &'a [CompileKind], mut f: F) -> CargoResult<Vec<(PackageId, &'a HashSet<Dependency>)>>
+    where
+        F: FnMut(&Dependency, CompileKind) -> CargoResult<bool> + 'b,
+    {
+        self.resolve.deps(pkg).filter_map(move |(id, deps)| {
+            for dep in deps {
+                if dep.kind() == DepKind::Development && self.has_dev_units == HasDevUnits::No {
+                    return None;
+                }
+                if self.force_all_targets == ForceAllTargets::No {
+                    let activated = kinds
+                        .iter()
+                        .chain(Some(&CompileKind::Host))
+                        .fold(Ok(false), |acc, kind| {
+                            match acc {
+                                Ok(false) => f(dep, *kind),
+                                _ => acc
+                            }
+                        });
+                    match activated {
+                        Ok(true) => (),
+                        Ok(false) => return None,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+            }
+            (!deps.is_empty()).then_some(Ok((id, deps)))
+        }).try_collect()
     }
 }
 

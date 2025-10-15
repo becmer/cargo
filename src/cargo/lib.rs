@@ -1,3 +1,4 @@
+#![feature(iterator_try_collect)]
 //! # Cargo as a library
 //!
 //! There are two places you can find API documentation of cargo-the-library,

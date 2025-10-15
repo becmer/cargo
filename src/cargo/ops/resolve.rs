@@ -266,13 +266,15 @@ pub fn resolve_ws_with_opts<'gctx>(
         .iter()
         .map(|(p, _fts)| p.package_id())
         .collect::<Vec<_>>();
-    pkg_set.download_accessible(
-        &resolved_with_overrides,
-        &member_ids,
+    let filtered_resolve = resolved_with_overrides.filter(
         has_dev_units,
+        force_all_targets,
+    );
+    pkg_set.download_accessible(
+        &filtered_resolve,
+        &member_ids,
         requested_targets,
         target_data,
-        force_all_targets,
     )?;
 
     let mut specs_and_features = Vec::new();
@@ -318,14 +320,16 @@ pub fn resolve_ws_with_opts<'gctx>(
             feature_opts,
         )?;
 
+        let filtered_resolve = resolved_with_overrides.filter(
+            has_dev_units,
+            force_all_targets,
+        );
         pkg_set.warn_no_lib_packages_and_artifact_libs_overlapping_deps(
             ws,
-            &resolved_with_overrides,
+            &filtered_resolve,
             &member_ids,
-            has_dev_units,
             requested_targets,
             target_data,
-            force_all_targets,
         )?;
 
         specs_and_features.push(SpecsAndResolvedFeatures {
